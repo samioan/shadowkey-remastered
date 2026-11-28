@@ -3,8 +3,42 @@
 #include <chrono>
 #include <cstring>
 
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+using SkSockLen = int;
+#else
+// POSIX sockets (the Vita port): same API, different names for the
+// Winsock-only bits. newlib on VitaSDK ships the BSD socket layer.
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/select.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+
+using SOCKET = int;
+#ifndef INVALID_SOCKET
+#define INVALID_SOCKET (-1)
+#endif
+#ifndef SD_BOTH
+#define SD_BOTH SHUT_RDWR
+#endif
+using SkSockLen = socklen_t;
+inline int closesocket(int s) { return close(s); }
+// The two call sites below test this against WSAEWOULDBLOCK; on POSIX a
+// non-blocking call can also surface EINTR, which must retry rather than
+// tear the connection down -- SocketErrorWouldBlock() covers both.
+inline bool SocketErrorWouldBlock() { return errno == EAGAIN || errno == EINTR; }
+#endif
+
+#ifdef _WIN32
+inline bool SocketErrorWouldBlock() { return WSAGetLastError() == WSAEWOULDBLOCK; }
+#endif
 
 namespace sk_net {
 
@@ -45,16 +79,25 @@ private:
 // ---- sockets ------------------------------------------------------------
 
 bool EnsureWinsock() {
+#ifdef _WIN32
     static const bool ok = [] {
         WSADATA data{};
         return WSAStartup(MAKEWORD(2, 2), &data) == 0;
     }();
     return ok;
+#else
+    return true;  // BSD sockets need no startup call
+#endif
 }
 
 void SetNonBlocking(SOCKET s) {
+#ifdef _WIN32
     u_long on = 1;
     ioctlsocket(s, FIONBIO, &on);
+#else
+    const int flags = fcntl(s, F_GETFL, 0);
+    fcntl(s, F_SETFL, flags | O_NONBLOCK);
+#endif
 }
 
 // A packet on TCP is a 4-byte little-endian length, then that many bytes.
@@ -119,7 +162,7 @@ private:
             if (sent > 0) {
                 out_.erase(out_.begin(), out_.begin() + sent);
             } else {
-                if (WSAGetLastError() != WSAEWOULDBLOCK) Close();
+                if (!SocketErrorWouldBlock()) Close();
                 return;
             }
         }
@@ -133,7 +176,7 @@ private:
             } else if (got == 0) {
                 Close();  // the other side hung up
             } else {
-                if (WSAGetLastError() != WSAEWOULDBLOCK) Close();
+                if (!SocketErrorWouldBlock()) Close();
                 return;
             }
         }
@@ -323,7 +366,7 @@ void MpLobby::Poll() {
     char buf[256];
     for (;;) {
         sockaddr_in from{};
-        int fromLen = sizeof(from);
+        SkSockLen fromLen = sizeof(from);
         const int got = recvfrom(d.udp, buf, sizeof(buf) - 1, 0, reinterpret_cast<sockaddr*>(&from), &fromLen);
         if (got <= 0) break;
         buf[got] = 0;
@@ -381,7 +424,9 @@ std::unique_ptr<MpLink> MpLobby::Connect(const MpHostEntry& host, int timeoutMs)
     FD_SET(s, &writable);
     FD_SET(s, &failed);
     timeval tv{timeoutMs / 1000, (timeoutMs % 1000) * 1000};
-    const int ready = select(0, nullptr, &writable, &failed, &tv);
+    // nfds is ignored on Windows; POSIX wants the highest fd + 1, so s+1
+    // is correct for both.
+    const int ready = select(s + 1, nullptr, &writable, &failed, &tv);
     if (ready <= 0 || !FD_ISSET(s, &writable)) {
         d.error = "no answer from " + host.address;
         closesocket(s);

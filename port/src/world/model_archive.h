@@ -102,6 +102,13 @@ struct Model {
     // axis -- see render3d/zone_renderer.h's Y-up finding). Used to tell a
     // rat or spider from a person without hardcoding a creature list.
     int16_t minLocalY = 0, maxLocalY = 0;
+    // M141: the squared distance from the model's own origin to its
+    // furthest vertex, taken over **every** animation frame. SubmitModel
+    // rotates a placement about that origin, and a rotation leaves a radius
+    // alone, so this one number bounds the model in any pose -- which is
+    // what lets it skip a placement the whole view frustum misses (see the
+    // cull at the top of SubmitModel). Squared so parsing needs no <cmath>.
+    float boundsRadiusSq = 0.0f;
     // Height in raw world units at 1:1 scale.
     int localHeight() const { return maxLocalY - minLocalY; }
 
