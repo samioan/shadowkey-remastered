@@ -69,6 +69,12 @@ __pycache__/
 # open-source (LGPL) and safe to redistribute in-tree. See the port
 # scaffold plan for the license/provenance rationale.
 /port/build/
+# The out-of-source trees this project actually builds in (VS generator for
+# Windows, VitaSDK toolchain for the console) plus the safety copy of the
+# Vita tree. ~2 GB of objects, all regenerable from CMake, never shipped.
+/port/build-win/
+/port/build-vita/
+/port/build-vita-backup-running/
 # M113: the shipping build's object tree and the folder it assembles for
 # zipping (port/build_dist.bat). Both are regenerable from that script.
 /port/build-dist/

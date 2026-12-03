@@ -3,7 +3,9 @@
 #include <cctype>
 #include <cstring>
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include "assets/gdr_font.h"
 
@@ -57,6 +59,7 @@ GdrFont& RealFont(BitmapFont::Face face = BitmapFont::Face::Ui) {
     return FontSlot(BitmapFont::Face::Ui);
 }
 
+#ifdef _WIN32
 // A TrueType path for DrawString, NOT currently used by default --
 // GdrFont (Ceurope.gdr, the real N-Gage ROM font) turned out to be
 // right after all; see this file's LoadRealFont for the full story of
@@ -192,6 +195,25 @@ TtfFont& RealTtfFont() {
     static TtfFont font;
     return font;
 }
+#else
+// Non-Windows (the Vita port): no GDI, so no TrueType path -- a .ttf
+// simply never loads (LoadRealFont returns false for it) and drawing
+// keeps using the .gdr bitmap font, which is what the game asks for
+// anyway. Same shape as the real class so the three call sites below
+// compile unchanged.
+class TtfFont {
+public:
+    bool Load(const std::string&, const std::string&, int) { return false; }
+    bool IsLoaded() const { return false; }
+    int Ascent() const { return 0; }
+    int MeasureWidth(std::string_view) const { return 0; }
+    void DrawString(Backbuffer&, int, int, std::string_view, uint16_t) {}
+};
+TtfFont& RealTtfFont() {
+    static TtfFont font;
+    return font;
+}
+#endif  // _WIN32
 
 // Each glyph is 7 rows x 5 columns, '#' = lit, '.' = off, written as
 // ASCII art so the shape is checkable by eye rather than by decoding a
@@ -356,7 +378,12 @@ bool BitmapFont::LoadRealFont(const std::string& path, const std::string& typefa
     // LatinBold12 matches exactly, letter for letter. Compression blur
     // on an ~11px bitmap font reads as "rounded" to the eye; it isn't.
     if (path.size() >= 4 &&
-        _stricmp(path.c_str() + path.size() - 4, ".ttf") == 0) {
+#ifdef _WIN32
+        _stricmp(path.c_str() + path.size() - 4, ".ttf") == 0
+#else
+        strcasecmp(path.c_str() + path.size() - 4, ".ttf") == 0
+#endif
+            ) {
         // The TTF path is the Ui face only -- it predates M111's second
         // face and nothing asks a .ttf for the small one.
         constexpr int kTtfPixelHeight = 8;

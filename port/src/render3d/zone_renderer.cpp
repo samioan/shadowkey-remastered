@@ -595,18 +595,50 @@ uint16_t ExpandRGB444(uint16_t raw444, float brightness) {
     return PackRGB565(shade(r), shade(g), shade(b));
 }
 
+// M142: `static_cast<int>(std::floor(f))` / `std::ceil(f)` on the
+// rasterizers' float coordinates are real libm calls on the Vita
+// (`floorf`/`ceilf` -- two of them per *painted pixel* for the texel
+// address, four more per triangle for the bounding box; visible as `bl
+// floorf` in the RasterizeTriangleT disassembly). Truncation toward zero
+// is already what `static_cast<int>` does; floor and ceil differ from it
+// only by the one step the fractional part puts on the wrong side --
+// negative fractions for floor, positive for ceil -- so one compare and
+// one conditional add/sub replaces the call. Bit-identical for every
+// finite value whose truncated form fits an int: a float >= 2^24 has no
+// fractional part left to lose, so the int->float round-trip the compare
+// does is exact there and the adjustment never fires (and out-of-range /
+// non-finite input is the same undefined cast the old code did anyway,
+// on the same value). The tracked `.ppm` dumps check exactly this.
+int FloorToInt(float f) {
+    const int i = static_cast<int>(f);
+    return i - (f < static_cast<float>(i) ? 1 : 0);
+}
+
+int CeilToInt(float f) {
+    const int i = static_cast<int>(f);
+    return i + (f > static_cast<float>(i) ? 1 : 0);
+}
+
 // M123: every rasterizer writes `ExpandRGB444(raw, 1.0f)`, a float multiply
 // and clamp per channel per pixel. At brightness 1 it is a pure function of
 // the 12-bit colour, so it is a 4096-entry table filled by that same
 // function -- the same values, without the arithmetic.
-uint16_t ExpandRGB444Full(uint16_t raw444) {
-    static const std::array<uint16_t, 4096> table = [] {
-        std::array<uint16_t, 4096> t{};
-        for (int i = 0; i < 4096; ++i) t[static_cast<size_t>(i)] = ExpandRGB444(static_cast<uint16_t>(i), 1.0f);
-        return t;
-    }();
-    return table[raw444 & 0x0fff];
-}
+//
+// M142: the table moved out of a function-local `static`. That static is a
+// thread-safe-initialization guard: every call -- i.e. every painted pixel,
+// in every rasterizer -- paid a `dmb` + guard-word load + branch before it
+// could index the table, and the guard kept the call itself from inlining
+// (the Vita dump shows a plain `bl ExpandRGB444Full` in the pixel loop).
+// At namespace scope the table is filled once during static init, the
+// values are the same ones that same function produced, and the accessor
+// below is a single masked load the compiler inlines everywhere.
+const std::array<uint16_t, 4096> g_ExpandRGB444FullTable = [] {
+    std::array<uint16_t, 4096> t{};
+    for (int i = 0; i < 4096; ++i) t[static_cast<size_t>(i)] = ExpandRGB444(static_cast<uint16_t>(i), 1.0f);
+    return t;
+}();
+
+uint16_t ExpandRGB444Full(uint16_t raw444) { return g_ExpandRGB444FullTable[raw444 & 0x0fff]; }
 
 // M123: **which pixels of a row can be inside a triangle.** The rasterizers
 // below test every pixel of the triangle's bounding box with three edge
@@ -688,12 +720,10 @@ void RasterizeTriangleT(Backbuffer& backbuffer, std::vector<float>& depthBuffer,
     const float invArea = 1.0f / area;  // M123, kFast only
     const int detailMask = SurfaceDetailMask(a.depthWorld, b.depthWorld, c.depthWorld);
 
-    int minX = std::max(0, static_cast<int>(std::floor(std::min({a.sx, b.sx, c.sx}))));
-    int maxX =
-        std::min(backbuffer.width() - 1, static_cast<int>(std::ceil(std::max({a.sx, b.sx, c.sx}))));
-    int minY = std::max(rows.begin, static_cast<int>(std::floor(std::min({a.sy, b.sy, c.sy}))));
-    int maxY = std::min(rows.end - 1,
-                         static_cast<int>(std::ceil(std::max({a.sy, b.sy, c.sy}))));
+    int minX = std::max(0, FloorToInt(std::min({a.sx, b.sx, c.sx})));
+    int maxX = std::min(backbuffer.width() - 1, CeilToInt(std::max({a.sx, b.sx, c.sx})));
+    int minY = std::max(rows.begin, FloorToInt(std::min({a.sy, b.sy, c.sy})));
+    int maxY = std::min(rows.end - 1, CeilToInt(std::max({a.sy, b.sy, c.sy})));
     if (minX > maxX || minY > maxY) return;
 
     for (int py = minY; py <= maxY; ++py) {
@@ -757,8 +787,8 @@ void RasterizeTriangleT(Backbuffer& backbuffer, std::vector<float>& depthBuffer,
             // so the >>8 is folded into that conversion; floor() handles
             // negative coordinates (real uOffset/vOffset values are often
             // negative) correctly before the mask wraps them.
-            int tx = static_cast<int>(std::floor(u)) & detailMask;
-            int ty = static_cast<int>(std::floor(v)) & detailMask;
+            int tx = FloorToInt(u) & detailMask;
+            int ty = FloorToInt(v) & detailMask;
 
             uint8_t texel = zone.TexelAt(textureIndex, tx, ty);
             // Per-pixel light, affinely interpolated across the triangle
@@ -834,12 +864,10 @@ void RasterizeModelTriangleT(Backbuffer& backbuffer, std::vector<float>& depthBu
     if (std::fabs(area) < 1e-6f) return;
     const float invArea = 1.0f / area;  // M123, kFast only
 
-    int minX = std::max(0, static_cast<int>(std::floor(std::min({a.sx, b.sx, c.sx}))));
-    int maxX =
-        std::min(backbuffer.width() - 1, static_cast<int>(std::ceil(std::max({a.sx, b.sx, c.sx}))));
-    int minY = std::max(rows.begin, static_cast<int>(std::floor(std::min({a.sy, b.sy, c.sy}))));
-    int maxY = std::min(rows.end - 1,
-                         static_cast<int>(std::ceil(std::max({a.sy, b.sy, c.sy}))));
+    int minX = std::max(0, FloorToInt(std::min({a.sx, b.sx, c.sx})));
+    int maxX = std::min(backbuffer.width() - 1, CeilToInt(std::max({a.sx, b.sx, c.sx})));
+    int minY = std::max(rows.begin, FloorToInt(std::min({a.sy, b.sy, c.sy})));
+    int maxY = std::min(rows.end - 1, CeilToInt(std::max({a.sy, b.sy, c.sy})));
     if (minX > maxX || minY > maxY) return;
 
     for (int py = minY; py <= maxY; ++py) {
@@ -982,11 +1010,30 @@ void RasterizeModelTriangleT(Backbuffer& backbuffer, std::vector<float>& depthBu
 // at Resolution Original every pixel is still the arithmetic the tracked
 // .ppm dumps pin. Chosen by the target's size, never by the band schedule,
 // so a banded frame and a one-pass frame of the same size stay identical.
+//
+// M141: **on the Vita the fast variant is not an above-native choice at
+// all.** Cortex-A9's VFPv3 has no hardware float divide, so every `/` in the
+// inner loop is a software `__aeabi_fdiv` call. At the native 176x208 the
+// slow path pays five of them for a pixel that shades, and still three for
+// every pixel the depth test rejects before it ever reaches a texel; the fast
+// path pays one and zero. The two differ only in the last bit -- precisely
+// the bit the tracked .ppm dumps pin -- and nothing on this target compares
+// against those dumps, so that fidelity is not worth a fifth of the frame.
+// Everywhere else the original rule stands: the target's size picks the
+// variant, never the band schedule, so a banded frame and a one-pass frame
+// of the same size stay identical.
+constexpr bool kNativeUsesFastRaster =
+#ifdef SK_VITA
+    true;
+#else
+    false;
+#endif
+
 void RasterizeTriangle(Backbuffer& backbuffer, std::vector<float>& depthBuffer, const RowSpan& rows,
                         const ProjectedVertex& a, const ProjectedVertex& b,
                         const ProjectedVertex& c, const Zone& zone, int textureIndex,
                         uint8_t hueGroup) {
-    if (backbuffer.width() > Backbuffer::kWidth) {
+    if (kNativeUsesFastRaster || backbuffer.width() > Backbuffer::kWidth) {
         RasterizeTriangleT<true>(backbuffer, depthBuffer, rows, a, b, c, zone, textureIndex,
                                  hueGroup);
     } else {
@@ -1001,7 +1048,7 @@ void RasterizeModelTriangle(Backbuffer& backbuffer, std::vector<float>& depthBuf
                             const Model& model, int skinIndex, bool asSkybox = false,
                             uint8_t* objectIds = nullptr, uint8_t objectId = 0,
                             int flashLevel = -1, const Zone* zone = nullptr) {
-    if (backbuffer.width() > Backbuffer::kWidth) {
+    if (kNativeUsesFastRaster || backbuffer.width() > Backbuffer::kWidth) {
         RasterizeModelTriangleT<true>(backbuffer, depthBuffer, rows, a, b, c, model, skinIndex,
                                       asSkybox, objectIds, objectId, flashLevel, zone);
     } else {
@@ -1025,10 +1072,10 @@ void FillBillboard(Backbuffer& backbuffer, std::vector<float>& depthBuffer, cons
     const float x0 = q.x0, x1 = q.x1, y0 = q.y0, y1 = q.y1;
     const float spanX = q.spanX, spanY = q.spanY, invW = q.invW;
     const int blendMode = q.blendMode, level = q.level;
-    const int px0 = std::max(0, static_cast<int>(std::floor(x0)));
-    const int px1 = std::min(backbuffer.width(), static_cast<int>(std::ceil(x1)));
-    const int py0 = std::max(rows.begin, static_cast<int>(std::floor(y0)));
-    const int py1 = std::min(rows.end, static_cast<int>(std::ceil(y1)));
+    const int px0 = std::max(0, FloorToInt(x0));
+    const int px1 = std::min(backbuffer.width(), CeilToInt(x1));
+    const int py0 = std::max(rows.begin, FloorToInt(y0));
+    const int py1 = std::min(rows.end, CeilToInt(y1));
 
     for (int py = py0; py < py1; ++py) {
         const int sy = static_cast<int>((static_cast<float>(py) + 0.5f - y0) / spanY *
@@ -1096,6 +1143,11 @@ public:
 
     int width() const { return width_; }
     int height() const { return height_; }
+
+    // M141: how many primitives this sink holds -- the frame's triangle
+    // load, which is what the HUD's CMD counter reads. Only a recording
+    // sink has any; a direct (one-pass) sink rasterizes as it goes.
+    size_t commandCount() const { return commands_.size(); }
 
     void Surface(const ProjectedVertex& a, const ProjectedVertex& b, const ProjectedVertex& c,
                  const Zone& zone, int textureIndex, uint8_t hueGroup) {
@@ -1171,9 +1223,8 @@ public:
             return;
         }
         quads_.push_back(q);
-        commands_.push_back(Command{Kind::Billboard, quads_.size() - 1,
-                                    static_cast<int>(std::floor(q.y0)),
-                                    static_cast<int>(std::ceil(q.y1))});
+        commands_.push_back(Command{Kind::Billboard, quads_.size() - 1, FloorToInt(q.y0),
+                                    CeilToInt(q.y1)});
     }
 
     // Draws every recorded primitive, in order, clipped to `rows`.
@@ -1265,9 +1316,8 @@ private:
 
     void Record(Kind kind, size_t index, const ProjectedVertex& a, const ProjectedVertex& b,
                 const ProjectedVertex& c) {
-        commands_.push_back(Command{kind, index,
-                                    static_cast<int>(std::floor(std::min({a.sy, b.sy, c.sy}))),
-                                    static_cast<int>(std::ceil(std::max({a.sy, b.sy, c.sy})))});
+        commands_.push_back(Command{kind, index, FloorToInt(std::min({a.sy, b.sy, c.sy})),
+                                    CeilToInt(std::max({a.sy, b.sy, c.sy}))});
     }
 
     Backbuffer* backbuffer_;
@@ -1312,6 +1362,45 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
     // -0x4000 the engine hands its own transform (see kSkyboxYaw), applied
     // in the same place a placed entity's converted heading lands.
     float modelYaw = asSkybox ? kSkyboxYaw : entityYaw + kModelForwardYawOffset;
+
+    // M141: **a placement the whole view frustum misses is never looked at
+    // again.** SubmitModel walks every face of every model with no culling
+    // at all -- its call site says as much ("no orientation, no distance
+    // culling") -- and a zone carries hundreds of placements, so most of the
+    // `record` phase was transforming, clipping and projecting geometry that
+    // ends up outside the 176x208 frame. Worse, every one of those triangles
+    // also became a command that each of the twelve bands had to read and
+    // reject again on replay, so the same waste showed up in `raster` too.
+    //
+    // What is tested is the sphere the placement rotates about: the model's
+    // own origin, which the rotation matrix cannot move, at a radius taken
+    // over every animation frame (Model::boundsRadiusSq) and multiplied by
+    // the instance's own uniform scale. All four frustum side planes pass
+    // through the eye, so "does the sphere clear one of them" is the whole
+    // test -- and it is conservative in the right direction: the region it
+    // keeps strictly contains what ClipNear can ever draw, so nothing
+    // visible can be lost. The skybox is exempt because it *is* the frame
+    // clear and has to be there whatever the camera does.
+    if (!asSkybox) {
+        const float radius =
+            std::sqrt(model.boundsRadiusSq) * std::fabs(scale) / kTileScale;
+        const float cx = offsetTileX - camX;
+        const float cy = offsetTileY - camY;
+        const float cz = offsetZ / kTileScale - camZ;
+        const float rright = cx * sinYaw - cy * cosYaw;
+        const float flatF = cx * cosYaw + cy * sinYaw;
+        const float rforward = flatF * cosPitch - cz * sinPitch;
+        const float rup = cz * cosPitch + flatF * sinPitch;
+        // The screen maps |right| <= forward * (width/2 / focalX), which is
+        // the wedge the two planes below bound; the plane normals carry a
+        // 1/sqrt(1 + tan^2) the test folds in as `lenX`/`lenY`.
+        const float tanX = (sink.width() * 0.5f) / focalX;
+        const float tanY = (sink.height() * 0.5f) / focalY;
+        const float lenX = std::sqrt(tanX * tanX + 1.0f);
+        const float lenY = std::sqrt(tanY * tanY + 1.0f);
+        if (std::fabs(rright) - tanX * rforward > radius * lenX) return;
+        if (std::fabs(rup) - tanY * rforward > radius * lenY) return;
+    }
 
     // M71 -- the placement transform, now `BuildRotationMatrix3x4`
     // (0x10073a70) verbatim instead of the yaw-only special case that
@@ -1567,7 +1656,9 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
     // same pixels, same arithmetic, a fraction of the time.
     const int height = targetHeight;
     int bands = 1;
-    if (backbufferPtr && targetWidth > Backbuffer::kWidth) {
+    // `splitRender` lets the native size in as well -- the diagnostic that
+    // separates record from raster where they are otherwise interleaved.
+    if (backbufferPtr && (targetWidth > Backbuffer::kWidth || splitRender)) {
         bands = std::max(1, std::min(height / 16, BandPool::Shared().threadCount() * 3));
         if (bandLimit > 0) bands = std::min(bands, bandLimit);
     }
@@ -2044,6 +2135,8 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
         TriangleSink direct(backbuffer, depthBuffer, /*recording=*/false);
         submitAll(direct, 0, faces.size(), 0, entities.size(), /*tail=*/true);
         m_Timings = Timings{msSince(frameStart), 0.0};
+        m_Timings.faceCount = static_cast<int>(faces.size());
+        m_Timings.entityCount = static_cast<int>(entities.size());
         return;
     }
 
@@ -2072,6 +2165,10 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
     for (auto& chunk : chunks) {
         chunk = std::make_unique<TriangleSink>(backbuffer, depthBuffer, /*recording=*/true);
     }
+    // M141: the serial head of `record`, timed right before the pool takes
+    // the parallel half -- the raycast and the face build above cannot be
+    // split, so this is the floor every renderer has to pay.
+    const double serialMs = msSince(frameStart);
     BandPool::Shared().Run(static_cast<int>(chunkCount), [&](int c) {
         const size_t i = static_cast<size_t>(c);
         TriangleSink& sink = *chunks[i];
@@ -2087,6 +2184,15 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
         }
     });
     m_Timings.recordMs = msSince(frameStart);
+    m_Timings.serialMs = serialMs;
+    m_Timings.faceCount = static_cast<int>(faces.size());
+    m_Timings.entityCount = static_cast<int>(entities.size());
+    // Summed, not accumulated: `m_Timings` outlives the frame, and the
+    // counter used to climb by one frame's worth of commands every render.
+    m_Timings.commandCount = 0;
+    for (const auto& chunk : chunks) {
+        m_Timings.commandCount += static_cast<int>(chunk->commandCount());
+    }
     const Clock::time_point rasterStart = Clock::now();
     BandPool::Shared().Run(bands, [&](int band) {
         const RowSpan rows{height * band / bands, height * (band + 1) / bands};

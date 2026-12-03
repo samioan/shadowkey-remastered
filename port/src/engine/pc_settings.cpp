@@ -142,12 +142,25 @@ void PcSettingsStore::Set(const PcSettings& settings) {
 bool PcSettingsStore::Load() {
     if (path_.empty()) return false;
     FILE* f = nullptr;
+#ifdef _WIN32
     if (fopen_s(&f, path_.c_str(), "r") != 0 || !f) return false;
+#else
+    f = std::fopen(path_.c_str(), "r");
+    if (!f) return false;
+#endif
     char line[128];
     while (std::fgets(line, sizeof(line), f)) {
         char key[64] = {};
         int value = 0;
-        if (sscanf_s(line, " %63[^= ] = %d", key, static_cast<unsigned>(sizeof(key)), &value) != 2) {
+        // MSVC's sscanf_s wants the string buffer's size after each %s-like
+        // conversion; plain sscanf on POSIX does not take it.
+#ifdef _WIN32
+        const int scanned =
+            sscanf_s(line, " %63[^= ] = %d", key, static_cast<unsigned>(sizeof(key)), &value);
+#else
+        const int scanned = std::sscanf(line, " %63[^= ] = %d", key, &value);
+#endif
+        if (scanned != 2) {
             continue;
         }
         // Stored as the option's *value* (a scale, a rate), not its index,
@@ -189,7 +202,12 @@ bool PcSettingsStore::Save() const {
     const std::filesystem::path parent = std::filesystem::path(path_).parent_path();
     if (!parent.empty()) std::filesystem::create_directories(parent, ec);
     FILE* f = nullptr;
+#ifdef _WIN32
     if (fopen_s(&f, path_.c_str(), "w") != 0 || !f) return false;
+#else
+    f = std::fopen(path_.c_str(), "w");
+    if (!f) return false;
+#endif
     std::fprintf(f,
                  "# Shadowkey PC port display settings (the Options screen's PC rows).\n"
                  "# resolution: 1 = original 176x208, 0 = auto (follow the window), 2..6 = "

@@ -47,6 +47,40 @@ if(MSVC)
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
+# --- PlayStation Vita -----------------------------------------------------
+#
+# The toolchain (share/vita.toolchain.cmake) sets VITA/BUILD_VITA, so this
+# block is what turns a VitaSDK cross-build into an actual Vita port. It
+# does three things: picks the SDL2 platform layer over the Win32 one
+# (every `#ifdef SK_VITA` in the sources hangs off the define set here),
+# pulls in SDL2 -- which ships inside VitaSDK and owns the screen, the
+# controls and the audio device on this host -- and switches off the one
+# feature that is built out of Windows APIs it does not have.
+if(VITA)
+  # The debug suite draws its overlay through GDI's AlphaBlend and reads
+  # the keyboard with GetKeyState(VK_CONTROL/VK_SHIFT) -- see
+  # SK_DEBUG_SUITE below for where those live. Neither exists here, so
+  # the suite is forced off rather than left to a default of ON that a
+  # plain reconfigure would silently turn back on.
+  set(SK_DEBUG_SUITE OFF CACHE BOOL "" FORCE)
+
+  # Everything SDL2 brings with it on this host: the GXM video driver, the
+  # accelerated renderer, the touch/keyboard/HID input, the audio device
+  # and the built-in "PSVita Controller" gamepad mapping. SDL2::SDL2 is
+  # the static target; SDL2main is deliberately *not* linked, because this
+  # port provides its own main() (SDL_main.h has no Vita branch, so the
+  # name is never rewritten -- see platform/sdl/window.cpp).
+  find_package(SDL2 REQUIRED)
+
+  # vita_create_self / vita_create_vpk, below. The toolchain defines the
+  # tool paths but does not include this file.
+  include("$ENV{VITASDK}/share/vita.cmake")
+
+  # Lets any source say "this is the Vita" without also having to notice
+  # what the compiler is.
+  add_compile_definitions(SK_VITA)
+endif()
+
 # --- Vendored Simkin C++ interpreter (LGPL, see third_party/simkin/PROVENANCE.md) ---
 # Only the "TreeNode" flavor (see upstream Src/Makefile's treenode_objects
 # list): the script parser/interpreter core, no XML backend (Expat/Xerces/
@@ -269,6 +303,37 @@ target_include_directories(sk_net PUBLIC src)
 if(WIN32)
   target_link_libraries(sk_net PUBLIC ws2_32)
   target_compile_definitions(sk_net PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+elseif(VITA)
+  # The POSIX branch of mp_transport.cpp calls socket()/connect()/select()
+  # as newlib spells them; libc.a implements those by calling sceNet*, so
+  # the kernel-side stub library has to come in with it. PUBLIC, because a
+  # static library cannot carry its own link dependencies -- whoever links
+  # sk_net has to link this too.
+  target_link_libraries(sk_net PUBLIC SceNet_stub SceNetCtl_stub)
+endif()
+
+# The platform layer is one list, chosen by host: the Win32 window/pad/
+# log/GDI stack, or its SDL2 twin for the Vita (src/platform/sdl/, whose
+# headers are interface-identical -- main.cpp switches its six includes
+# on SK_VITA and nothing else about the game changes).
+if(VITA)
+  set(SK_PLATFORM_SOURCES
+    src/platform/sdl/console_tee.cpp
+    src/platform/sdl/crash_report.cpp
+    src/platform/sdl/d3d11_renderer.cpp
+    src/platform/sdl/exe_dir.cpp
+    src/platform/sdl/gamepad.cpp
+    src/platform/sdl/window.cpp
+  )
+else()
+  set(SK_PLATFORM_SOURCES
+    src/platform/win32/console_tee.cpp
+    src/platform/win32/crash_report.cpp
+    src/platform/win32/d3d11_renderer.cpp
+    src/platform/win32/exe_dir.cpp
+    src/platform/win32/gamepad.cpp
+    src/platform/win32/window.cpp
+  )
 endif()
 
 add_executable(shadowkey_port
@@ -276,12 +341,7 @@ add_executable(shadowkey_port
   src/assets/gdr_font.cpp
   src/assets/sprite_archive.cpp
   src/graphics/bitmap_font.cpp
-  src/platform/win32/console_tee.cpp
-  src/platform/win32/crash_report.cpp
-  src/platform/win32/d3d11_renderer.cpp
-  src/platform/win32/exe_dir.cpp
-  src/platform/win32/gamepad.cpp
-  src/platform/win32/window.cpp
+  ${SK_PLATFORM_SOURCES}
 )
 
 target_include_directories(shadowkey_port PRIVATE src)
@@ -303,6 +363,65 @@ if(WIN32)
   # name at run time, so a machine without it still starts and draws in
   # software.
   target_link_libraries(shadowkey_port PRIVATE d3d11 dxgi)
+endif()
+
+if(VITA)
+  # SDL2's own stubs arrive with the imported target (SceGxm, SceDisplay,
+  # SceCtrl, SceAppMgr, SceAudio, ... -- SDL2staticTargets.cmake). These
+  # are the ones it does not name but this port still needs:
+  #
+  #   pthread          std::thread, used by render3d/band_pool.h's
+  #                    multi-threaded band renderer
+  #   SceNet(_Ctl)     the sceNet* backend behind newlib's BSD socket
+  #                    layer -- mp_transport.cpp reaches it as plain
+  #                    socket()/connect()/select(), but the *implementation*
+  #                    in libc.a calls sceNetInit & friends
+  #   SceLibKernel     sceClib*/sceKernel* that libc.a itself calls
+  #                    (printf's reent setup, the stdio locks)
+  #
+  # All four are static archives, so a library nothing references costs
+  # nothing at all; listing them speculatively is cheaper than guessing
+  # which undefined symbol the next link will report.
+  target_link_libraries(shadowkey_port PRIVATE
+    SDL2::SDL2
+    pthread
+    SceNet_stub
+    SceNetCtl_stub
+    SceLibKernel_stub)
+
+  # An archive member is only extracted to satisfy a *strong* reference, but
+  # libstdc++'s gthr-posix.h reaches every pthread entry point through a
+  # weakref (__gthrw(pthread_*)), so the members defining them are never
+  # pulled in -- only pthread_create/pthread_join survive, because
+  # std_thread.h's _M_thread_deps_never_run() names those two outright.
+  #
+  # That leaves pthread_cancel at address 0, and pthread_cancel is
+  # GTHR_ACTIVE_PROXY on this target: __gthread_active_p() then answers
+  # false, std::thread's constructor throws
+  #   std::system_error("Enable multithreading to use std::thread")
+  # out of BandPool's constructor with nobody catching it, and
+  # std::terminate() turns that into a coredump. (pthread_cond_*/pthread_once
+  # are in the same boat -- BandPool's condition_variable needs them.)
+  #
+  # Naming them here makes the linker extract them, so the weak references
+  # land on real code. Nothing on Windows sees any of this.
+  target_link_options(shadowkey_port PRIVATE
+    "LINKER:--undefined=pthread_cancel"
+    "LINKER:--undefined=pthread_cond_wait"
+    "LINKER:--undefined=pthread_cond_broadcast"
+    "LINKER:--undefined=pthread_cond_signal"
+    "LINKER:--undefined=pthread_cond_destroy"
+    "LINKER:--undefined=pthread_once")
+
+  # eboot.bin, and the VPK that carries it. The game data is deliberately
+  # *not* packed into the VPK: it lives on the memory card under
+  # ux0:data/shadowkey/ (see main.cpp's SK_VITA paths), which keeps the
+  # package small and lets the data be replaced without reinstalling.
+  vita_create_self(eboot shadowkey_port)
+  vita_create_vpk(shadowkey SKVA00001 eboot
+    NAME "Shadowkey"
+    VERSION 01.00
+  )
 endif()
 
 # --- M113: the launcher -----------------------------------------------

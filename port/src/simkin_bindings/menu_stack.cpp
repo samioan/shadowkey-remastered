@@ -15,6 +15,7 @@
 #include "audio/audio_engine.h"
 #include "engine/input_state.h"
 #include "simkin_bindings/game_constants.h"
+#include "simkin_bindings/item_executable.h"
 #include "simkin_bindings/language.h"
 #include "simkin_bindings/level_executable.h"
 #include "simkin_bindings/menu_executable.h"
@@ -306,7 +307,11 @@ bool MenuStack::ActuallySaveGame(int slot) {
     s.used = true;
     std::time_t now = std::time(nullptr);
     std::tm local{};
+#ifdef _WIN32
     localtime_s(&local, &now);
+#else
+    localtime_r(&now, &local);  // POSIX: same result, arguments swapped
+#endif
     char buf[32];
     std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M", &local);
     s.timeStr = buf;

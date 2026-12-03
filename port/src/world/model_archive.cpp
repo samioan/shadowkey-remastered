@@ -151,6 +151,20 @@ bool ParseModelResourceImpl(const uint8_t* blob, size_t size, Model& out, size_t
         }
     }
 
+    // M141: the bounding sphere about the model's own origin, over every
+    // frame -- see Model::boundsRadiusSq and the cull in SubmitModel.
+    {
+        float radiusSq = 0.0f;
+        for (const ModelVertex& v : out.vertices) {
+            const float x = static_cast<float>(v.x);
+            const float y = static_cast<float>(v.y);
+            const float z = static_cast<float>(v.z);
+            const float d = x * x + y * y + z * z;
+            if (d > radiusSq) radiusSq = d;
+        }
+        out.boundsRadiusSq = radiusSq;
+    }
+
     // Frame 0's vertical extent (see Model::minLocalY).
     if (h2 > 0) {
         out.minLocalY = out.vertices[0].y;

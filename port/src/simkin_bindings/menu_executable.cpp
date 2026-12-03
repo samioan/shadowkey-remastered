@@ -5,6 +5,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifndef _WIN32
+#include <strings.h>  // strcasecmp
+#endif
 #include <fstream>
 #include <iterator>
 #include <vector>
@@ -735,7 +738,14 @@ void MenuExecutable::EnsurePcSettingRows() {
     if (!pc) return;
     // The screen mainmenu.s creates as `CreateMenu("Options")` -- the one
     // both the front end and the in-game menu open with `MenuOptions`.
-    if (_stricmp(m_ScriptName.c_str(), "Options") != 0) return;
+    if (
+#ifdef _WIN32
+        _stricmp(m_ScriptName.c_str(), "Options") != 0
+#else
+        strcasecmp(m_ScriptName.c_str(), "Options") != 0
+#endif
+    )
+        return;
     const int language = m_Stack.language();
 
     // M133: the PC rows live on their own page now (see portSettingsOpen()).

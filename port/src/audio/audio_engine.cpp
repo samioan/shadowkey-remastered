@@ -1,5 +1,10 @@
 #include "audio/audio_engine.h"
 
+// The XAudio2/COM backend below is Windows-only; everywhere else (the
+// Vita port) uses the SDL2 mixer backend at the bottom of this file.
+// The public interface is identical either way -- see audio_engine.h.
+#ifdef _WIN32
+
 #include <windows.h>
 
 #include <xaudio2.h>
@@ -188,3 +193,278 @@ void AudioEngine::Update() {
 }
 
 }  // namespace sk
+
+#else  // !_WIN32 -- the SDL2 backend (Vita port)
+
+// One SDL2 audio device, opened by Init(), pulls buffers from a callback
+// that mixes every playing voice itself: same one-shot/looping/repeat
+// semantics and the same kMaxSimultaneousVoices cap as the XAudio2 path,
+// with per-voice linear resampling (the real sounds are 8 kHz, the device
+// is whatever SDL gave us) and mono->stereo upmix. XAudio2 used to do all
+// of that for free; here it is ~80 lines.
+
+#include <SDL2/SDL.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace sk {
+
+namespace {
+
+// One playing voice. `sound` must outlive playback -- same contract as the
+// XAudio2 path (every real Sound comes from sound_archive.h's decode
+// cache, which lives for the whole session). `pos` is a fractional
+// position in *source* frames; `repeats` is the engine's own repeat count
+// (kRepeatForever = 255 loops until something stops it).
+struct SdlVoice {
+    const Sound* sound = nullptr;
+    double pos = 0.0;
+    float gain = 1.0f;
+    int repeats = 1;
+    bool done = false;
+};
+
+}  // namespace
+
+struct AudioEngine::Impl {
+    SDL_AudioDeviceID dev = 0;
+    int outRate = 44100;
+    int outChannels = 2;
+    std::vector<SdlVoice> sfx;
+    SdlVoice music;
+    bool hasMusic = false;
+    std::vector<int32_t> acc;  // mix accumulator, resized on the audio thread
+    int sfxVolumePercent = 100;
+    int musicVolumePercent = 100;
+    MusicFade fade;
+    int musicRequestedVolume = kDefaultSoundVolume;
+    int musicCurrentVolume = kDefaultSoundVolume;
+    int fadeAccumulatorMs = 0;
+
+    void ApplyMusicGain() {
+        // The music voice's gain is the pair of knobs the XAudio2 path fed
+        // to SetVolume(): the music master slider and the fade's current
+        // step, through the engine's own curve.
+        music.gain = VoiceGain(musicVolumePercent, musicCurrentVolume);
+    }
+
+    // The audio callback runs on SDL's own thread; every mutation of the
+    // voice lists goes through the device lock (no-op before Init(), when
+    // there is no callback to race with yet).
+    void Lock() {
+        if (dev) SDL_LockAudioDevice(dev);
+    }
+    void Unlock() {
+        if (dev) SDL_UnlockAudioDevice(dev);
+    }
+
+    static void SDLCALL MixTrampoline(void* userdata, Uint8* stream, int len) {
+        static_cast<Impl*>(userdata)->Mix(stream, len);
+    }
+
+    void Mix(Uint8* stream, int len) {
+        const int frames = len / (outChannels * 2);
+        if (frames <= 0) return;
+        acc.assign(static_cast<size_t>(frames) * outChannels, 0);
+
+        auto mixVoice = [&](SdlVoice& v) {
+            if (!v.sound || v.done) return;
+            const Sound& s = *v.sound;
+            const int ch = s.channels;
+            const int total = static_cast<int>(s.samples.size() / static_cast<size_t>(ch));
+            if (total <= 0) return;
+            const double step = static_cast<double>(s.sampleRate) / outRate;
+            for (int f = 0; f < frames && !v.done; ++f) {
+                if (v.pos >= total) {
+                    if (v.repeats >= kRepeatForever) {
+                        v.pos -= total;
+                    } else if (v.repeats > 1) {
+                        --v.repeats;
+                        v.pos = 0.0;
+                    } else {
+                        v.done = true;
+                        break;
+                    }
+                }
+                const int i0 = static_cast<int>(v.pos);
+                const int i1 = (i0 + 1 < total) ? i0 + 1 : i0;
+                const double t = v.pos - i0;
+                const int16_t* a = &s.samples[static_cast<size_t>(i0) * ch];
+                const int16_t* b = &s.samples[static_cast<size_t>(i1) * ch];
+                int32_t* dst = &acc[static_cast<size_t>(f) * outChannels];
+                for (int c = 0; c < outChannels; ++c) {
+                    // Mono plays on every output channel; stereo keeps its
+                    // own layout (an extra channel beyond the source takes
+                    // the source's last one rather than dropping it).
+                    const int sc = (ch == 1) ? 0 : (c < ch ? c : ch - 1);
+                    const double sa = a[sc];
+                    const double sb = b[sc];
+                    dst[c] += static_cast<int32_t>((sa + (sb - sa) * t) * v.gain);
+                }
+                v.pos += step;
+            }
+        };
+
+        for (SdlVoice& v : sfx) mixVoice(v);
+        if (hasMusic) mixVoice(music);
+
+        int16_t* out = reinterpret_cast<int16_t*>(stream);
+        const size_t n = acc.size();
+        for (size_t i = 0; i < n; ++i) {
+            int32_t x = acc[i];
+            if (x > 32767) x = 32767;
+            if (x < -32768) x = -32768;
+            out[i] = static_cast<int16_t>(x);
+        }
+
+        // Finished one-shots drop out here too, so a voice slot never
+        // stays occupied past its last sample between Update() calls.
+        sfx.erase(std::remove_if(sfx.begin(), sfx.end(),
+                                 [](const SdlVoice& v) { return v.done; }),
+                  sfx.end());
+        if (hasMusic && music.done) {
+            hasMusic = false;
+            music = SdlVoice{};
+        }
+    }
+};
+
+AudioEngine::AudioEngine() : impl_(new Impl()) {}
+
+AudioEngine::~AudioEngine() {
+    if (impl_->dev) {
+        SDL_CloseAudioDevice(impl_->dev);
+        impl_->dev = 0;
+    }
+    delete impl_;
+}
+
+bool AudioEngine::Init() {
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
+        std::printf("AudioEngine: SDL audio init failed: %s\n", SDL_GetError());
+        return false;
+    }
+    SDL_AudioSpec want{};
+    SDL_AudioSpec have{};
+    want.freq = 44100;
+    want.format = AUDIO_S16SYS;
+    want.channels = 2;
+    want.samples = 512;
+    want.callback = Impl::MixTrampoline;
+    want.userdata = impl_;
+    // The device starts paused; outRate/outChannels are read by the
+    // callback, so they are set before unpausing below.
+    impl_->dev = SDL_OpenAudioDevice(nullptr, 0, &want, &have,
+                                     SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
+    if (!impl_->dev) {
+        std::printf("AudioEngine: SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
+        return false;
+    }
+    impl_->outRate = have.freq;
+    impl_->outChannels = have.channels;
+    SDL_PauseAudioDevice(impl_->dev, 0);
+    return true;
+}
+
+void AudioEngine::PlaySfx(const Sound& sound, int volume, int repeats) {
+    if (!impl_->dev || sound.empty() || repeats <= 0) return;
+    impl_->Lock();
+    // Reap finished voices first so the engine's eight-voice cap counts
+    // what is actually sounding (same order as the XAudio2 path).
+    impl_->sfx.erase(std::remove_if(impl_->sfx.begin(), impl_->sfx.end(),
+                                    [](const SdlVoice& v) { return v.done; }),
+                     impl_->sfx.end());
+    if (static_cast<int>(impl_->sfx.size()) < kMaxSimultaneousVoices) {
+        SdlVoice v;
+        v.sound = &sound;
+        v.gain = VoiceGain(impl_->sfxVolumePercent, volume);
+        v.repeats = repeats;
+        impl_->sfx.push_back(v);
+    }
+    impl_->Unlock();
+}
+
+void AudioEngine::PlayMusic(const Sound& sound, int volume, int repeats) {
+    if (!impl_->dev || sound.empty()) return;
+    impl_->Lock();
+    impl_->music = SdlVoice{};
+    impl_->music.sound = &sound;
+    impl_->music.repeats = repeats;
+    impl_->musicRequestedVolume = volume;
+    impl_->musicCurrentVolume = volume;
+    impl_->fade.Reset();
+    impl_->hasMusic = true;
+    impl_->ApplyMusicGain();
+    impl_->Unlock();
+}
+
+void AudioEngine::StopMusic() {
+    impl_->Lock();
+    impl_->hasMusic = false;
+    impl_->music = SdlVoice{};
+    impl_->Unlock();
+}
+
+void AudioEngine::FadeMusic() {
+    impl_->Lock();
+    impl_->fade.Fade(impl_->musicCurrentVolume);
+    impl_->Unlock();
+}
+
+void AudioEngine::UnFadeMusic() {
+    impl_->Lock();
+    impl_->fade.UnFade();
+    impl_->Unlock();
+}
+
+bool AudioEngine::musicFading() const {
+    return impl_->fade.fadingOut() || impl_->fade.fadingIn();
+}
+
+void AudioEngine::TickMusicFade(int deltaMs) {
+    if (!impl_->fade.fadingOut() && !impl_->fade.fadingIn()) return;
+    // One step per mixing buffer in the original (see the XAudio2 path).
+    constexpr int kBufferMs = kMixBufferSamples * 1000 / kSampleRateHz;  // 32
+    impl_->Lock();
+    impl_->fadeAccumulatorMs += deltaMs;
+    while (impl_->fadeAccumulatorMs >= kBufferMs) {
+        impl_->fadeAccumulatorMs -= kBufferMs;
+        impl_->musicCurrentVolume = impl_->fade.Step(impl_->musicCurrentVolume);
+        if (!impl_->fade.fadingOut() && !impl_->fade.fadingIn()) break;
+    }
+    impl_->ApplyMusicGain();
+    impl_->Unlock();
+}
+
+void AudioEngine::SetSfxVolumePercent(int percent) {
+    impl_->Lock();
+    impl_->sfxVolumePercent = percent < 0 ? 0 : (percent > 100 ? 100 : percent);
+    impl_->Unlock();
+}
+
+void AudioEngine::SetMusicVolumePercent(int percent) {
+    impl_->Lock();
+    impl_->musicVolumePercent = percent < 0 ? 0 : (percent > 100 ? 100 : percent);
+    // Re-gain the already-playing track so the slider is audible while it
+    // is being dragged, not only on the next PlayMusic().
+    impl_->ApplyMusicGain();
+    impl_->Unlock();
+}
+
+int AudioEngine::sfxVolumePercent() const { return impl_->sfxVolumePercent; }
+int AudioEngine::musicVolumePercent() const { return impl_->musicVolumePercent; }
+
+void AudioEngine::Update() {
+    impl_->Lock();
+    impl_->sfx.erase(std::remove_if(impl_->sfx.begin(), impl_->sfx.end(),
+                                    [](const SdlVoice& v) { return v.done; }),
+                     impl_->sfx.end());
+    impl_->Unlock();
+}
+
+}  // namespace sk
+
+#endif  // _WIN32

@@ -1,7 +1,42 @@
 #pragma once
 #include <optional>
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+// The VK_* codes this file and main.cpp's key handling use, at the values
+// Windows headers give them -- the SDL platform layer (platform/sdl/
+// window.cpp) translates its scancodes into exactly these, so the mapping
+// below is the single source of truth on every platform.
+#define VK_LBUTTON 0x01
+#define VK_BACK 0x08
+#define VK_TAB 0x09
+#define VK_RETURN 0x0D
+#define VK_ESCAPE 0x1B
+#define VK_SPACE 0x20
+#define VK_LEFT 0x25
+#define VK_UP 0x26
+#define VK_RIGHT 0x27
+#define VK_DOWN 0x28
+// The whole keypad block, not just the two ends: the SDL platform layer
+// (platform/sdl/window.cpp) turns SDL's KP_1..KP_9 scancodes into
+// VK_NUMPAD1..VK_NUMPAD9 by adding to VK_NUMPAD0, and mpAddressKey in
+// main.cpp ranges over VK_NUMPAD0..VK_NUMPAD9.
+#define VK_NUMPAD0 0x60
+#define VK_NUMPAD1 0x61
+#define VK_NUMPAD2 0x62
+#define VK_NUMPAD3 0x63
+#define VK_NUMPAD4 0x64
+#define VK_NUMPAD5 0x65
+#define VK_NUMPAD6 0x66
+#define VK_NUMPAD7 0x67
+#define VK_NUMPAD8 0x68
+#define VK_NUMPAD9 0x69
+#define VK_DECIMAL 0x6E
+#define VK_OEM_MINUS 0xBD
+#define VK_OEM_PERIOD 0xBE
+#define VK_OEM_1 0xBA
+#endif
 
 #include "engine/input_state.h"
 

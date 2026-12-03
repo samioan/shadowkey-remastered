@@ -532,6 +532,15 @@ public:
     // bands change no pixel.
     int bandLimit = 0;
 
+    // Diagnostic: split a *native* 176x208 frame the same way a larger one
+    // is split -- recorded first, then replayed in bands -- so lastTimings()
+    // reports `record` and `raster` separately instead of the single
+    // interleaved number the one-pass native path can only report (see the
+    // note on Timings below). Off by default: the one-pass path is the
+    // shipped one and this adds a record/replay round trip to it. Armed by
+    // an empty `splitrender` file in the Vita data root (main.cpp).
+    bool splitRender = false;
+
     // M126: where the last Render() spent its time, in milliseconds. `record`
     // is everything up to the rasterizer: the visibility raycast, the face
     // build, and transforming, clipping and projecting every triangle.
@@ -540,6 +549,19 @@ public:
     struct Timings {
         double recordMs = 0.0;
         double rasterMs = 0.0;
+        // M141: `recordMs`' serial head -- the visibility raycast, the ring
+        // expansion around the camera and CollectFaces, every one of which
+        // runs before the pool is handed the transform/clip/project chunks.
+        // `recordMs - serialMs` is the half the threads actually split, and
+        // only a banded frame sets it at all.
+        double serialMs = 0.0;
+        // M141: the frame's triangle load -- the faces and entities the
+        // passes walked, and the primitives the chunks recorded for the bands
+        // to replay. `commandCount` is 0 on a one-pass frame, which records
+        // nothing and rasterizes straight through.
+        int faceCount = 0;
+        int entityCount = 0;
+        int commandCount = 0;
     };
     Timings lastTimings() const { return m_Timings; }
 

@@ -31,6 +31,9 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <strings.h>  // strcasecmp
+#endif
 
 #include "skTreeNode.h"
 #include "assets/game_config.h"
@@ -50,20 +53,48 @@
 #include "graphics/bitmap_font.h"
 #include "graphics/scene_upscale.h"
 #include "graphics/text_box.h"
+// The platform layer is chosen here and nowhere else: everything below
+// this point talks to sk::Window / sk::Gamepad / sk::ExecutableDirectory
+// through one interface with two implementations (platform/win32 for the
+// Windows build, platform/sdl for the PlayStation Vita). The headers are
+// interchangeable by construction -- same class, same methods, same
+// meaning -- so no other line of this file knows which host it is on.
+#ifdef SK_VITA
+#include "platform/sdl/d3d11_renderer.h"
+#else
 #include "platform/win32/d3d11_renderer.h"
+#endif
 #include "net/mp_session.h"
 #include "net/mp_world_fns.h"
 #include "simkin_bindings/mp_hooks.h"
 #include "render3d/gpu_frame.h"
 #include "graphics/viewport.h"
+#ifdef SK_VITA
+#include "platform/sdl/console_tee.h"
+#include "platform/sdl/crash_report.h"
+#include "platform/sdl/exe_dir.h"
+#include "platform/sdl/gamepad.h"
+#else
 #include "platform/win32/console_tee.h"
 #include "platform/win32/crash_report.h"
 #include "platform/win32/exe_dir.h"
 #include "platform/win32/gamepad.h"
+#endif
 #include "engine/mouse_look_keys.h"
 #include "engine/credits_roll.h"
 #include "engine/boot_sequence.h"
+#ifdef SK_VITA
+#include "platform/sdl/window.h"
+#else
 #include "platform/win32/window.h"
+#endif
+#ifdef SK_VITA
+// Only for the Vita's own path plumbing below (mkdir + strerror on it).
+#include <cctype>
+#include <cerrno>
+#include <cstring>
+#include <sys/stat.h>
+#endif
 #include "render3d/camera.h"
 #include "render3d/zone_renderer.h"
 #include "simkin_bindings/combat.h"
@@ -3807,7 +3838,39 @@ void RenderBootScreen(sk::Backbuffer& backbuffer, sk::SpriteArchive& sprites,
 // every caller below then keeps the exact path it used before this
 // milestone, so a bare run out of a build directory is unchanged. Joins
 // `SK_FONT_TYPEFACE`/`SK_DUMP_MENUS`/`SK_DEBUG_*`.
+#ifdef SK_VITA
+// The one folder on the memory card this port owns -- game data read from
+// it, log/saves/settings written to it, so a player and an uninstaller
+// each have exactly one place to look.
+//
+//   ux0:data/shadowkey/
+//     game/        the English install's system/apps/6r51, copied as-is
+//     game-rus/    the same tree with the Russian overlay's files on top
+//     fonts/       Ceurope.gdr, Browsereur.gdr
+//     language.txt optional: "rus" picks game-rus, anything else game/
+//     shadowkey_port.log, *.set, *.sav, mp_host.txt   (written here)
+constexpr const char* kVitaDataRoot = "ux0:data/shadowkey";
+
+// mkdir rather than std::filesystem::create_directories: the path carries
+// a Vita device prefix ("ux0:"), and a POSIX path walker would happily
+// try to *create* the "ux0:data" component as a directory first. One
+// level is all this root ever needs -- the card ships with "ux0:data/"
+// already there.
+bool MakeVitaDataRoot() {
+    if (mkdir(kVitaDataRoot, 0777) == 0) return true;
+    if (errno == EEXIST) return true;  // already there, which is the norm
+    std::printf("shadowkey-port: could not create %s (%s)\n", kVitaDataRoot,
+                std::strerror(errno));
+    return false;
+}
+#endif
+
 std::string UserDirectory() {
+#ifdef SK_VITA
+    // No launcher to set SK_USER_DIR, and nothing beside the executable
+    // is writable (app0: is read-only), so the memory card decides.
+    return MakeVitaDataRoot() ? std::string(kVitaDataRoot) : std::string();
+#else
     const char* fromEnvironment = std::getenv("SK_USER_DIR");
     if (!fromEnvironment || !*fromEnvironment) return std::string();
     std::error_code error;
@@ -3816,7 +3879,73 @@ std::string UserDirectory() {
     std::printf("shadowkey-port: SK_USER_DIR=%s is unusable (%s) -- falling back\n",
                 fromEnvironment, error.message().c_str());
     return std::string();
+#endif
 }
+
+#ifdef SK_VITA
+// Which of the two installed language trees this run reads from.
+//
+// Russian is not one of the five languages SetLanguage() switches between
+// (engine/language.h: the shipped install carries its Russian text in the
+// *English* stringtable slot, as a patch over the English tree rather than
+// as a sixth table), so it cannot be chosen from the Options screen -- it
+// is a different set of files, picked before anything is loaded. Hence a
+// plain text file rather than a menu: the choice has to survive a restart
+// anyway, and there is no UI yet that runs before the string table does.
+//
+// Both trees are complete copies of system/apps/6r51; `game-rus` is the
+// English one with the Russian overlay's six files written over it.
+std::string VitaScriptRoot(const std::string& dataRoot) {
+    const std::string english = dataRoot + "/game";
+    const std::string russian = dataRoot + "/game-rus";
+
+    std::string wanted = "eng";
+    if (std::ifstream in(dataRoot + "/language.txt"); in) {
+        std::string word;
+        if (in >> word && word == "rus") wanted = "rus";
+    }
+    const std::string chosen = wanted == "rus" ? russian : english;
+    const std::string other = wanted == "rus" ? english : russian;
+
+    // Presence is checked by listing the directory rather than by stat-ing
+    // "stringtable.eng": the file on disk is "StringTable.eng", and the
+    // host this runs on may well compare case-sensitively (the loader
+    // below asks for the lowercase spelling the Windows build has always
+    // gotten away with).
+    auto usable = [](const std::string& root) {
+        std::error_code error;
+        for (const auto& entry : std::filesystem::directory_iterator(root, error)) {
+            if (error) break;
+            if (!entry.is_regular_file()) continue;
+            std::string name = entry.path().filename().string();
+            std::transform(name.begin(), name.end(), name.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (name == "stringtable.eng") return true;
+        }
+        return false;
+    };
+
+    if (usable(chosen)) {
+        std::printf("shadowkey-port: reading the game from %s (%s)\n", chosen.c_str(),
+                    wanted == "rus" ? "Russian" : "English");
+        return chosen;
+    }
+    if (usable(other)) {
+        std::printf("shadowkey-port: %s is missing -- falling back to %s\n", chosen.c_str(),
+                    other.c_str());
+        return other;
+    }
+    std::printf(
+        "shadowkey-port: no game data found.\n"
+        "  Copy the N-Gage install's system/apps/6r51 directory to\n"
+        "  %s/game/  (English)\n"
+        "  and/or the same copy with the Russian overlay's six files on top to\n"
+        "  %s/game-rus/  (Russian), then choose with %s/language.txt.\n",
+        dataRoot.c_str(), dataRoot.c_str(), dataRoot.c_str());
+    return chosen;  // the caller's own "failed to load stringtable" says why
+}
+#endif
+
 
 // M113: the window scale, likewise. Was a hardcoded 3x below; the launcher
 // offers 2x/3x/4x and passes the choice through here. Out-of-range values
@@ -3861,6 +3990,13 @@ int main(int argc, char** argv) {
     // M36: right after the tee, so a crash report lands in the log too.
     sk::InstallCrashReporter();
 
+#ifdef SK_VITA
+    // There is no repository layout to climb out of here: the executable
+    // lives in the app's read-only mount and the game data lives on the
+    // memory card, so the script root is chosen outright (see
+    // VitaScriptRoot above) instead of being derived from exe_dir.h.
+    const std::string defaultScriptRoot = VitaScriptRoot(kVitaDataRoot);
+#else
     // Both this and fontPath's default below are resolved relative to the
     // executable's own location (exe_dir.h), not the process's current
     // working directory -- that varies by launch method (double-click in
@@ -3875,6 +4011,7 @@ int main(int argc, char** argv) {
         repoRoot +
         "/The-Elder-Scrolls-Travels-Shadowkey_N-Gage_EN-FR-DE-ES-IT_USA-Europe-"
         "EnFrDeEsIt-26102004/system/apps/6r51";
+#endif
     const char* scriptRoot = argc > 1 ? argv[1] : defaultScriptRoot.c_str();
 
     sk::StringTable strings;
@@ -3951,7 +4088,15 @@ int main(int argc, char** argv) {
     // point argv[2] at wherever it's been extracted to locally.
     // Missing/bad file is non-fatal -- DrawString keeps using the
     // placeholder glyphs, same as every other optional real asset here.
+#ifdef SK_VITA
+    // Copied beside the game data rather than out of the repository's
+    // port/assets/fonts/ -- there is no repository on the device. argv
+    // never carries it either (the Vita launches with no command line), so
+    // this is the only path there is.
+    const std::string defaultFontPath = std::string(kVitaDataRoot) + "/fonts/Ceurope.gdr";
+#else
     const std::string defaultFontPath = repoRoot + "/port/assets/fonts/Ceurope.gdr";
+#endif
     const char* fontPath = argc > 2 ? argv[2] : defaultFontPath.c_str();
     // M110: `SK_FONT_TYPEFACE` overrides which typeface is taken from the
     // store -- the game itself asks for two by name, so being able to ask
@@ -4905,6 +5050,173 @@ int main(int argc, char** argv) {
     auto sceneLayer = [&]() -> sk::Backbuffer& {
         return sceneLayout.wide() ? wideLayer : backbuffer;
     };
+#ifdef SK_VITA
+    // Frame-time diagnostics drawn over the picture (Vita only -- a desktop
+    // build must look exactly as it always did). The log on the memory card
+    // is not reliable evidence of where a frame goes (it has been observed
+    // empty after a hard kill, stdout being fully buffered), so the numbers
+    // ride on screen instead.
+    //
+    // Six numbers, four lines (a native frame is 176px wide and 6px per
+    // glyph fits 29 characters -- one line clipped past the right edge):
+    //   FPS    real frames per second (EMA of the interval, vsync included)
+    //   LOOP   the interval minus everything measured below: scripts, input,
+    //          the loop itself. Large means the frame is NOT spent drawing.
+    //   REND   zoneRenderer.Render, every call since the last present -- the
+    //          software 3D raster, the part a GPU renderer would replace
+    //   PRE    the present call (upload + blit + vsync wait)
+    //   HUD    drawHudLayer: viewmodel, vitals bars, compass, captions
+    //   BUILD  FrameInterpolator::Build -- the interpolated frame's lists
+    //   TICK   the whole fixed 25Hz tick, for context only: its own render,
+    //          HUD and present are already counted above, so TICK is not a
+    //          part of the sum and must not be added to the other five.
+    // REND, PRE, HUD and BUILD accumulate across a present and are cleared
+    // after it, so together with LOOP they partition the interval.
+    // SK_VITA diagnostic: `splitrender` arms the zone renderer's native-size
+    // band split, which is what separates `record` (raycast, face build,
+    // transform, clip, project) from `raster` (the pixel work). Without it
+    // the native one-pass path interleaves the two and reports the whole
+    // frame as `record` alone, so REND's split cannot be read at all.
+    bool splitRenderArmed = false;
+#ifdef SK_VITA
+    {
+        std::ifstream splitProbe(std::string(kVitaDataRoot) + "/splitrender");
+        splitRenderArmed = splitProbe.good();
+    }
+    // Armed here rather than at the render sites: zoneRenderer outlives the
+    // probe and the flag only ever changes once, at startup.
+    zoneRenderer.splitRender = splitRenderArmed;
+#endif
+    struct {
+        std::chrono::steady_clock::time_point lastPresent = std::chrono::steady_clock::now();
+        double intervalMs = 0;
+        double presentMs = 0;
+        double tickMs = 0;
+        double rendMs = 0;
+        double hudMs = 0;
+        double buildMs = 0;
+        // M131: the zone renderer's own split of REND, added the same way
+        // and reset with the rest. Zero unless `splitrender` is armed.
+        double recordMs = 0;
+        double rasterMs = 0;
+        // M141: the serial head of `record` (the visibility raycast plus the
+        // face build -- the part no worker pool can split) and the frame's
+        // triangle load. The times accumulate like the rest; the counts are
+        // per Render call, so the frame's last one wins.
+        double serialMs = 0;
+        int commandCount = 0;
+        int faceCount = 0;
+        int entityCount = 0;
+    } frameStats;
+    sk::Backbuffer statScratch;
+    auto presentCounted = [&](const sk::Backbuffer& frame) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const double dt =
+            std::chrono::duration<double, std::milli>(t0 - frameStats.lastPresent).count();
+        frameStats.lastPresent = t0;
+        // First sample is from startup, not from a frame: skip it.
+        if (dt > 0 && dt < 5000) {
+            frameStats.intervalMs =
+                frameStats.intervalMs <= 0 ? dt : frameStats.intervalMs * 0.9 + dt * 0.1;
+        }
+        statScratch = frame;
+        const double fps = frameStats.intervalMs > 0 ? 1000.0 / frameStats.intervalMs : 0.0;
+        // Everything the four stage timers did not account for: scripts,
+        // input, the loop itself. Clamped at zero -- PRE is measured from
+        // the *previous* present's start, so rounding can push the sum a
+        // hair past the interval.
+        double loop = frameStats.intervalMs - frameStats.rendMs - frameStats.hudMs -
+                      frameStats.buildMs - frameStats.presentMs;
+        if (loop < 0) loop = 0;
+        char line1[64];
+        char line2[64];
+        char line3[64];
+        char line4[64];
+        char line5[64];
+        char line6[64];
+        // Uppercase on purpose: the fallback font BitmapFont reaches for
+        // when the .gdr is missing has no lowercase glyphs at all, and the
+        // whole point is that these words be readable.
+        std::snprintf(line1, sizeof(line1), "FPS %4.1f  LOOP %4.1f", fps, loop);
+        std::snprintf(line2, sizeof(line2), "REND %4.1f  PRE %4.1f",
+                      frameStats.rendMs, frameStats.presentMs);
+        std::snprintf(line3, sizeof(line3), "HUD %4.1f  BUILD %4.1f",
+                      frameStats.hudMs, frameStats.buildMs);
+        std::snprintf(line4, sizeof(line4), "TICK %4.1f  %s", frameStats.tickMs,
+                      window.RendererName().c_str());
+        // M131: only on an armed split does REND break into its two halves;
+        // otherwise this line carries the split's own flag so the absence of
+        // the numbers reads as "not armed" rather than as "record is 0".
+        if (splitRenderArmed) {
+            // M141: SER is the record phase's serial head -- the visibility
+            // raycast and the face build, which run before the pool takes
+            // the transform/clip/project chunks. REC minus SER is the half
+            // the worker threads actually split.
+            std::snprintf(line5, sizeof(line5), "REC %4.1f RAS %4.1f SER %4.1f",
+                          frameStats.recordMs, frameStats.rasterMs, frameStats.serialMs);
+        } else {
+            std::snprintf(line5, sizeof(line5), "SPLIT OFF");
+        }
+        // M141: the frame's triangle load -- the primitives the chunks
+        // recorded, and the faces and entities the passes walked over.
+        std::snprintf(line6, sizeof(line6), "CMD %d F %d E %d", frameStats.commandCount,
+                      frameStats.faceCount, frameStats.entityCount);
+        const uint16_t statColor = sk::PackRGB565(255, 255, 64);
+        // A black plate under the text. The picture behind the counter is
+        // whatever the sky happens to be, and yellow on white is unreadable
+        // at six pixels a glyph -- the first builds of this overlay were
+        // reported back as "just the FPS", which is exactly what a player
+        // can pick out of it. Full width of the frame, tall enough for all
+        // six lines (y = 1, 10, 19, 28, 37, 46 plus a glyph's own height).
+        for (int row = 0; row < 55; ++row) {
+            for (int col = 0; col < statScratch.width(); ++col) {
+                statScratch.SetPixel(col, row, 0);
+            }
+        }
+        sk::BitmapFont::DrawString(statScratch, 2, 1, line1, statColor);
+        sk::BitmapFont::DrawString(statScratch, 2, 10, line2, statColor);
+        sk::BitmapFont::DrawString(statScratch, 2, 19, line3, statColor);
+        sk::BitmapFont::DrawString(statScratch, 2, 28, line4, statColor);
+        sk::BitmapFont::DrawString(statScratch, 2, 37, line5, statColor);
+        sk::BitmapFont::DrawString(statScratch, 2, 46, line6, statColor);
+        window.Present(statScratch);
+        frameStats.presentMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                .count();
+        // The stage timers are per-interval: what they just reported belongs
+        // to the frame on its way to the screen. TICK is deliberately kept --
+        // the last tick's cost stays visible on an iteration where no tick
+        // ran, which is exactly the common case above 25 FPS.
+        frameStats.rendMs = 0;
+        frameStats.hudMs = 0;
+        frameStats.buildMs = 0;
+        frameStats.recordMs = 0;
+        frameStats.rasterMs = 0;
+        frameStats.serialMs = 0;
+        frameStats.commandCount = 0;
+        frameStats.faceCount = 0;
+        frameStats.entityCount = 0;
+    };
+#else
+    auto presentCounted = [&](const sk::Backbuffer& frame) { window.Present(frame); };
+#endif
+
+    // SK_VITA diagnostic: an empty `norender` file in the data root skips the
+    // software 3D raster entirely -- in the tick's own frame and in the
+    // interpolated one between ticks alike. The frame rate left behind is
+    // the answer to "is drawing the world what the frames are spent on":
+    // recovering to ~25 says yes and points a GPU renderer at it, staying at
+    // 5-6 says the cost is scripts/AI, which no renderer will find. Off the
+    // Vita the file cannot exist, the flag stays false, and the branch is
+    // plain dead code -- so the call sites need no #ifdef of their own.
+    bool skipWorldRender = false;
+#ifdef SK_VITA
+    {
+        std::ifstream norenderProbe(std::string(kVitaDataRoot) + "/norender");
+        skipWorldRender = norenderProbe.good();
+    }
+#endif
+
     auto beginScene = [&]() -> sk::Backbuffer& {
         sceneLayout.width = currentViewWidth();
         sceneScale = currentRenderScale(sceneLayout.width);
@@ -4928,9 +5240,9 @@ int main(int argc, char** argv) {
             frame = &hiResScene.Compose(sceneLayer());
         }
         sk_debug::ScopedTimer presentTimer("present");
-        window.Present(*frame);
+        presentCounted(*frame);
 #else
-        window.Present(composited() ? hiResScene.Compose(sceneLayer()) : backbuffer);
+        presentCounted(composited() ? hiResScene.Compose(sceneLayer()) : backbuffer);
 #endif
     };
     // M130: a full-screen 2D frame -- a menu, a loading screen, the credits
@@ -5005,7 +5317,7 @@ int main(int argc, char** argv) {
         const sk::Backbuffer& native = *nativePtr;
         const int width = currentViewWidth();
         if (width <= sk::Backbuffer::kWidth || native.width() != sk::Backbuffer::kWidth) {
-            window.Present(native);
+            presentCounted(native);
             return;
         }
         constexpr int kNear = 128, kFar = 64;  // of 256: beside the panel, at the edge
@@ -5047,7 +5359,7 @@ int main(int argc, char** argv) {
                                 level(d, width - rightStart));
             }
         }
-        window.Present(menuWide);
+        presentCounted(menuWide);
     };
     auto menuBackdropFor = [&](sk_bindings::MenuExecutable* menu) -> const sk::Backbuffer* {
         if (!menu || menu->backgroundId() < 0) return nullptr;
@@ -5290,18 +5602,51 @@ int main(int argc, char** argv) {
         }
         sk::Backbuffer& scene = beginScene();
         zoneRenderer.fogPercent = pcSettings.settings().fogPercent();  // M123
-#if SK_DEBUG_SUITE
-        // SK_DEBUG_SUITE (M68): a counter and a timer around the 3D pass.
-        sk_debug::Count("render.frames");
-        {
-            sk_debug::ScopedTimer renderTimer("render3d");
-            zoneRenderer.Render(scene, *gameZone, camera, entities, &modelArchive, billboards);
-        }
-#else
-        zoneRenderer.Render(scene, *gameZone, camera, entities, &modelArchive, billboards);
+#ifdef SK_VITA
+        const auto rendT0 = std::chrono::steady_clock::now();
 #endif
+        if (skipWorldRender) {
+            scene.Fill(0);  // diagnostic: the world is not drawn at all
+        } else {
+#if SK_DEBUG_SUITE
+            // SK_DEBUG_SUITE (M68): a counter and a timer around the 3D pass.
+            sk_debug::Count("render.frames");
+            {
+                sk_debug::ScopedTimer renderTimer("render3d");
+                zoneRenderer.Render(scene, *gameZone, camera, entities, &modelArchive,
+                                    billboards);
+            }
+#else
+            zoneRenderer.Render(scene, *gameZone, camera, entities, &modelArchive, billboards);
+#endif
+        }
         endScene();
+#ifdef SK_VITA
+        // This is where the in-game frame is actually drawn: the tick's own
+        // render is the fallback path, and on the Vita the interpolated
+        // frame between ticks does the work -- which is why the first
+        // version of this counter reported REND 0.0 in the middle of play.
+        frameStats.rendMs += std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - rendT0)
+                                 .count();
+        // M131: the renderer's own split, if the call actually ran one.
+        {
+            const auto t = zoneRenderer.lastTimings();
+            frameStats.recordMs += t.recordMs;
+            frameStats.rasterMs += t.rasterMs;
+            frameStats.serialMs += t.serialMs;
+            frameStats.commandCount = t.commandCount;
+            frameStats.faceCount = t.faceCount;
+            frameStats.entityCount = t.entityCount;
+        }
+        const auto hudT0 = std::chrono::steady_clock::now();
+#endif
         drawHudLayer(camera, /*overlays=*/true);
+#ifdef SK_VITA
+        frameStats.hudMs += std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - hudT0)
+                                .count();
+#endif
         presentScene();
     };
 
@@ -5443,7 +5788,11 @@ int main(int argc, char** argv) {
     // ---- what the session asks ----
     mpWorld.levelIndex = [&](const std::string& name) {
         for (int i = 0; i < kMpLevelCount; ++i) {
+#ifdef _WIN32
             if (_stricmp(kMpLevels[i], name.c_str()) == 0) return i;
+#else
+            if (strcasecmp(kMpLevels[i], name.c_str()) == 0) return i;
+#endif
         }
         return 0;
     };
@@ -11374,11 +11723,48 @@ int main(int argc, char** argv) {
             // M119: through the Resolution setting's scene target, which at
             // the original Resolution is the Backbuffer itself.
             zoneRenderer.fogPercent = pcSettings.settings().fogPercent();  // M123
-            zoneRenderer.Render(beginScene(), *gameZone, gameCamera, gameEntities, &modelArchive);
-            endScene();
+#ifdef SK_VITA
+            // The software 3D raster on its own -- the stage a GPU renderer
+            // (VitaGL) would take over, timed separately from the rest of
+            // the tick so the on-screen counter can tell "the engine is
+            // slow" from "drawing the world is slow".
+            const auto rendT0 = std::chrono::steady_clock::now();
+#endif
+            if (skipWorldRender) {
+                beginScene().Fill(0);  // diagnostic: the world is not drawn
+                endScene();
+            } else {
+                zoneRenderer.Render(beginScene(), *gameZone, gameCamera, gameEntities,
+                                    &modelArchive);
+                endScene();
+            }
+#ifdef SK_VITA
+            frameStats.rendMs += std::chrono::duration<double, std::milli>(
+                                     std::chrono::steady_clock::now() - rendT0)
+                                     .count();
+            // M131: only when the renderer ran -- `skipWorldRender` leaves
+            // lastTimings() holding the previous frame's numbers.
+            if (!skipWorldRender) {
+                const auto t = zoneRenderer.lastTimings();
+                frameStats.recordMs += t.recordMs;
+                frameStats.rasterMs += t.rasterMs;
+                frameStats.serialMs += t.serialMs;
+                frameStats.commandCount = t.commandCount;
+                frameStats.faceCount = t.faceCount;
+                frameStats.entityCount = t.entityCount;
+            }
+#endif
             // M79: the viewmodel under the HUD here too -- see the main
             // in-game draw above for FUN_10029cb0's own order.
+#ifdef SK_VITA
+            const auto hudT0 = std::chrono::steady_clock::now();
+#endif
             drawHudLayer(gameCamera, /*overlays=*/false);
+#ifdef SK_VITA
+            frameStats.hudMs += std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - hudT0)
+                                    .count();
+#endif
             presentScene();
             return;
         }
@@ -11687,7 +12073,15 @@ int main(int argc, char** argv) {
         if (clock.PollTick()) {
             lastTickAt = FrameClock::now();
             tickWasGameplay = false;
+#ifdef SK_VITA
+            const auto tickT0 = std::chrono::steady_clock::now();
             runTick();
+            frameStats.tickMs = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - tickT0)
+                                    .count();
+#else
+            runTick();
+#endif
             // Anything but gameplay breaks the chain: a menu, a load, a
             // vignette. The next gameplay tick starts it again from itself.
             if (!tickWasGameplay) gameplayFrames.Reset();
@@ -11701,7 +12095,15 @@ int main(int argc, char** argv) {
         if (!frameDue(now, fps)) return;
         const float alpha = std::chrono::duration<float>(now - lastTickAt).count() /
                             std::chrono::duration<float>(sk::GameClock::kTickInterval).count();
+#ifdef SK_VITA
+        const auto buildT0 = std::chrono::steady_clock::now();
+#endif
         gameplayFrames.Build(alpha, interpCamera, interpEntities, interpBillboards);
+#ifdef SK_VITA
+        frameStats.buildMs += std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - buildT0)
+                                  .count();
+#endif
         // M125: the mouse's share of the view is not interpolated. A frame
         // between ticks is drawn up to a tick behind the latest one, which
         // is invisible for walking and turning keys but makes a mouse feel

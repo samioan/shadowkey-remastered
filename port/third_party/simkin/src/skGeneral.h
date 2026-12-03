@@ -56,11 +56,20 @@
 
 typedef unsigned int USize;
 
+#ifdef __GNUC__
+// The macro form below breaks libstdc++ headers (std::max in <algorithm>
+// and friends), which MSVC's STL tolerates but GCC does not. SimKin's only
+// two call sites are same-typed, so the std:: functions are a drop-in.
+#include <algorithm>
+using std::max;
+using std::min;
+#else
 #ifndef max
 #define max(a,b) (((a)>(b))?(a):(b))
 #endif
 #ifndef min
 #define min(a,b) (((a)<(b))?(a):(b))
+#endif
 #endif
 
 // Windows Specific Thread Control...
@@ -182,7 +191,7 @@ inline void ExitSystem()
 }
 #else
 #define STREAMS_ENABLED
-#if (_MSC_VER>1300)
+#if defined(__GNUC__) || (defined(_MSC_VER) && (_MSC_VER>1300))
 #define STL_STREAMS 1
 #endif
 #define EXCEPTIONS_DEFINED
